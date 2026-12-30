@@ -1,139 +1,248 @@
-# Pre-requisite libraries
+# GitHub Commits Analyzer
+# Fetches last 60 commits for a GitHub user and calculates statistics
+
 import pathlib
-import os
-import requests
+import sys
 import csv
-import pandas as pd
-import numpy as np
-import math
+import getpass
+import requests
+from datetime import datetime, timezone
+from urllib.parse import quote
+
+GITHUB_API_URL = 'https://api.github.com/search/commits'
+REQUEST_TIMEOUT = 10  # seconds
+MAX_COMMITS_PER_REQUEST = 60
 
 
-# Receive GitHub username, token & Repo to search
+def sanitize_filename(name):
+    """Remove/replace characters that are invalid in filenames."""
+    invalid_chars = '<>:"|?*/'
+    for char in invalid_chars:
+        name = name.replace(char, '_')
+    return name.replace('\\', '_')
+
+
 def get_user_input():
-    git_user_repo = 'NoRepo'
-    git_pers_token = 'NoToken'
+    """Receive GitHub username, token, and optional repo to search."""
     git_user_name = input('Enter a valid GitHub user name: ').strip()
-    if git_user_name != '':
-        git_pers_token = input("Enter your personal access GitHub token: ").strip()
-        if git_pers_token == '':
-            print('Invalid token, try again')
-            exit()
-        user_input_repo = input("Search a specific repo: Enter Y, to search all GitHub: Enter 'N': ").upper()
-        if user_input_repo == 'Y':
-            git_user_repo = input("Enter the repo to be searched ex: USERNAME/Repo: octokit/octokit.rb: ").strip()
-        elif user_input_repo == 'N':
-            git_user_repo = 'NoRepo'
-        else:
-            print("Invalid input, Enter a Y/N, try again")
-            exit()
-    else:
-        print("Invalid input, Try again and enter a valid GitHub user name")
-        exit()
+    if not git_user_name:
+        print('Error: GitHub username cannot be empty')
+        sys.exit(1)
+
+    git_pers_token = getpass.getpass("Enter your personal access GitHub token: ").strip()
+    if not git_pers_token:
+        print('Error: GitHub token cannot be empty')
+        sys.exit(1)
+
+    search_specific = input("Search a specific repo? (Y/N): ").strip().upper()
+    git_user_repo = None
+
+    if search_specific == 'Y':
+        git_user_repo = input("Enter the repo (format: USERNAME/REPO or ORG/REPO): ").strip()
+        if not git_user_repo:
+            print('Error: Repository name cannot be empty')
+            sys.exit(1)
+        if '/' not in git_user_repo:
+            print('Error: Repository must be in format USERNAME/REPO')
+            sys.exit(1)
+    elif search_specific != 'N':
+        print('Error: Please enter Y or N')
+        sys.exit(1)
+
     return git_user_name, git_user_repo, git_pers_token
 
 
-# function to receive URL and store last 60 commits in JSON
-def get_all_commits(git_url, git_header):
-    git_data = ''
+def get_all_commits(user, repo, token):
+    """Fetch last MAX_COMMITS_PER_REQUEST commits from GitHub API."""
+    # Build query parameters
+    if repo:
+        query = f'author:{user} repo:{repo}'
+    else:
+        query = f'author:{user}'
+
+    params = {
+        'q': query,
+        'per_page': MAX_COMMITS_PER_REQUEST,
+        'sort': 'committer-date',
+        'order': 'desc'
+    }
+
+    headers = {
+        'Accept': 'application/vnd.github+json',
+        'Authorization': f'token {token}',
+        'User-Agent': 'gitHubCommits'
+    }
+
+    response = None
     try:
-        response = requests.get(git_url, headers=git_header)
+        response = requests.get(
+            GITHUB_API_URL,
+            params=params,
+            headers=headers,
+            timeout=REQUEST_TIMEOUT
+        )
         response.raise_for_status()
-    except requests.exceptions.HTTPError as errhttp:
-        print(errhttp)
-    except requests.exceptions.ConnectionError as errcon:
-        print(errcon)
-    except requests.exceptions.Timeout as errtime:
-        print(errtime)
-    except requests.exceptions.RequestException as errexcep:
-        print(errexcep)
-    else:
         json_response = response.json()
-        git_data = json_response['items']
-    return git_data
+        return json_response.get('items', [])
+    except requests.exceptions.Timeout:
+        print('Error: Request timed out. Please check your connection.')
+        sys.exit(1)
+    except requests.exceptions.HTTPError as e:
+        if response is not None:
+            if response.status_code == 401:
+                print('Error: Authentication failed. Check your GitHub token.')
+            elif response.status_code == 403:
+                print('Error: Access forbidden. Check token permissions and rate limits.')
+            elif response.status_code == 422:
+                print('Error: Invalid request. Check username and repository name.')
+            else:
+                print(f'Error: HTTP {response.status_code} - {e}')
+        else:
+            print(f'Error: HTTP request failed - {e}')
+        sys.exit(1)
+    except ValueError:
+        print('Error: Invalid JSON response from GitHub API')
+        sys.exit(1)
+    except requests.exceptions.RequestException as e:
+        print(f'Error: Request failed - {e}')
+        sys.exit(1)
 
 
-# Write user's last 60 commits to a csv file
-def write_user_commits(git_output_data):
-    data_file = open(output_file, 'w')
-    csv_writer = csv.writer(data_file)
-    file_loc = pathlib.Path(__file__).resolve().parent
-    git_data_file = gituser + '.csv'
+def write_user_commits(git_output_data, output_path):
+    """Write commit data to CSV file."""
+    if not git_output_data:
+        print('No commits found.')
+        return False
 
-    header = ['Author', 'Repo', 'Commit_date', 'Commit_URL']
-    csv_writer.writerow(header)
+    try:
+        with open(output_path, 'w', newline='', encoding='utf-8') as data_file:
+            csv_writer = csv.writer(data_file)
+            header = ['Author', 'Repo', 'Commit_date', 'Commit_URL', 'Commit_HTML_URL']
+            csv_writer.writerow(header)
 
-    for items in git_output_data:
-        extract_committer = items['commit']['committer']
-        extract_tmp_date = pd.Timestamp(extract_committer['date'])
-        extract_date = extract_tmp_date.tz_convert(tz='EST')
-        extract_repo = items['repository']['name']
-        extract_author = items['author']['login']
-        extract_commit_url = items['commit']['url']
-        csv_values = [extract_author, extract_repo, extract_date, extract_commit_url]
-        csv_writer.writerow(csv_values)
+            for item in git_output_data:
+                try:
+                    committer_date = item['commit']['committer']['date']
+                    repo_name = item['repository']['full_name']
+                    author = item['author']['login']
+                    commit_api_url = item['commit']['url']
+                    commit_html_url = item['html_url']
 
-    data_file.close()
-    print("Last 60 commits for entered user are written in the following file:", file_loc / git_data_file)
-    return data_file
+                    # Parse and convert timezone to UTC for consistency
+                    dt = datetime.fromisoformat(committer_date.replace('Z', '+00:00'))
+                    dt_utc = dt.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
 
+                    csv_writer.writerow([author, repo_name, dt_utc, commit_api_url, commit_html_url])
+                except (KeyError, ValueError) as e:
+                    print(f'Warning: Skipping malformed commit entry: {e}')
+                    continue
 
-# Compute mean time between the last 60 commits
-def avg_commit_time(file_to_read):
-    file = open(file_to_read)
-    reader = csv.reader(file)
-    lines = len(list(reader))
-    if lines > 1:
-        data = pd.read_csv(file_to_read, parse_dates=['Commit_date'])
-        diff_list = []
-        for i in range((lines - 2)):
-            diff_list.append(((data['Commit_date'][i]) - (data['Commit_date'][i + 1])).total_seconds())
-
-        avg = round(np.average(diff_list))
-        days = math.floor(avg / 86400)
-        hours = math.floor((avg % 86400) / 3600)
-        minutes = math.floor(((avg % 86400) % 3600) % 60)
-        print(f'Total Average commit time in seconds -  {avg}')
-        print(f'Average time for commits : {days} days, {hours} hours, {minutes} minutes')
-    else:
-        print("There are no commits found for the given user, try with another user/repo")
-    file.close()
+        print(f'✓ Commits written to: {output_path.resolve()}')
+        return True
+    except IOError as e:
+        print(f'Error: Could not write to file - {e}')
+        sys.exit(1)
 
 
-# Initialize variables
-url = ''
-headers = ''
+def calculate_stats(file_path):
+    """Calculate mean commit time from CSV file."""
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            reader = csv.reader(f)
+            rows = list(reader)
+    except IOError as e:
+        print(f'Error: Could not read file - {e}')
+        sys.exit(1)
 
-# Call user input
-gituser, gitrepo, gittoken = get_user_input()
-token = os.getenv('GITHUB_TOKEN', gittoken)
-user_to_check = gituser
-repo_to_check = gitrepo
+    if len(rows) <= 2:  # Header + 1 commit minimum needed for stats
+        print('Note: Need at least 2 commits to calculate average time between commits.')
+        return
 
-# Validate user input
-if gituser != '' and gitrepo != 'NoRepo':
-    github_api = 'https://api.github.com/search/commits'
-    sort_params = '&per_page=60&sort=committer-date&order=desc'
-    query_params = '?q=author:' + user_to_check + '+repo:' + repo_to_check + sort_params
-    output_file = gituser + '.csv'
-    url = github_api + query_params
-elif gitrepo != '' and gitrepo == 'NoRepo':
-    github_api = 'https://api.github.com/search/commits'
-    query_params = '?q=author:' + user_to_check + '&per_page=60&sort=committer-date&order=desc'
-    output_file = gituser + '.csv'
-    url = github_api + query_params
+    try:
+        dates = []
+        for row in rows[1:]:  # Skip header
+            try:
+                date_str = row[2]  # Commit_date column
+                # Parse the UTC datetime
+                dt = datetime.strptime(date_str, '%Y-%m-%d %H:%M:%S UTC')
+                dates.append(dt)
+            except (IndexError, ValueError) as e:
+                print(f'Warning: Skipping malformed date: {e}')
+                continue
 
-# Assign header values
-headers = {'Accept': 'application/vnd.github.cloak-preview.json', 'Authorization': f'token {token}'}
+        if len(dates) < 2:
+            print('Note: Need at least 2 commits with valid dates to calculate average.')
+            return
 
-# Call function to get last 60 commits
-git_hub_data = get_all_commits(url, headers)
+        # Calculate time differences between consecutive commits
+        time_diffs = []
+        for i in range(len(dates) - 1):
+            time_diff = (dates[i] - dates[i + 1]).total_seconds()
+            time_diffs.append(time_diff)
 
-# pass the csv file to find mean commit time
-if git_hub_data != '':
-    write_output_to_csv = write_user_commits(git_hub_data)
-    filepath = pathlib.Path(__file__).resolve().parent
-    csv_file = gituser + '.csv'
-    file_to_compute_mean = filepath / csv_file
-    avg_commit_time(file_to_compute_mean)
-else:
-    print("Your request couldn't be processed due to above error, verify if the GitHub User/Token is valid")
+        # Calculate statistics
+        avg_seconds = sum(time_diffs) / len(time_diffs)
+        total_span = (dates[0] - dates[-1]).total_seconds()
+
+        # Convert to days, hours, minutes
+        days = int(avg_seconds // 86400)
+        hours = int((avg_seconds % 86400) // 3600)
+        minutes = int(((avg_seconds % 86400) % 3600) / 60)
+        seconds = int(avg_seconds % 60)
+
+        print(f'\n=== Commit Statistics ===')
+        print(f'Total commits analyzed: {len(dates)}')
+        print(f'Time span: {int(total_span // 86400)} days')
+        print(f'Average time between commits: {days}d {hours}h {minutes}m {seconds}s')
+        print(f'Average (seconds): {avg_seconds:.1f}s')
+
+    except Exception as e:
+        print(f'Error: Could not calculate statistics - {e}')
+        sys.exit(1)
+
+
+def main():
+    """Main program flow."""
+    print('=' * 60)
+    print('GitHub Commits Analyzer')
+    print('=' * 60)
+    print()
+
+    # Get user input
+    username, repo, token = get_user_input()
+
+    # Sanitize username for filename
+    safe_username = sanitize_filename(username)
+    output_file = pathlib.Path.cwd() / f'{safe_username}_commits.csv'
+
+    # Warn if file will be overwritten
+    if output_file.exists():
+        print(f'Note: {output_file.name} will be overwritten.')
+
+    print(f'\nFetching commits for: {username}', end='')
+    if repo:
+        print(f' (repo: {repo})', end='')
+    print('...')
+
+    # Fetch commits
+    commits = get_all_commits(username, repo, token)
+
+    if not commits:
+        print('No commits found for the given criteria.')
+        return
+
+    # Write to CSV
+    if write_user_commits(commits, output_file):
+        print(f'({len(commits)} commits)')
+        # Calculate and display statistics
+        calculate_stats(output_file)
+
+    print()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        print('\n\nInterrupted by user.')
+        sys.exit(0)
